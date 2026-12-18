@@ -463,5 +463,188 @@ class RecheckFindings(Base):
         self.assertTrue(path.is_symlink())
 
 
+class GcDone(Base):
+    """gc --done clears ended work at once and leaves anything that may report again."""
+
+    def dead_pid(self):
+        child = subprocess.Popen([sys.executable, '-c', 'pass'])
+        child.wait()
+        return str(child.pid)
+
+    def shift(self, source, item, key, by):
+        path = self.home / source / f'{item}.json'
+        data = json.loads(path.read_text())
+        data[key] += by
+        path.write_text(json.dumps(data))
+
+    def gc(self, *argv):
+        code, out = run('gc', *argv)
+        self.assertEqual(code, 0)
+        return out
+
+    def seed(self):
+        # Over: these go.
+        run('put', 'xverify', 'ok-run')
+        run('done', 'xverify', 'ok-run', '--exit-code', '0')
+        run('put', 'xverify', 'bad-run')
+        run('done', 'xverify', 'bad-run', '--exit-code', '2')
+        run('put', 'mcp', 'gone', '--pid', self.dead_pid())
+        run('put', 'job', 'closed-ok')
+        run('done', 'job', 'closed-ok', '--state', 'ok')
+        run('put', 'job', 'marked-failed', '--state', 'failed')
+        # Alive or unknown: these stay.
+        run('put', 'xverify', 'live', '--pid', str(os.getpid()))
+        run('put', 'job', 'no-pid')
+        run('put', 'job', 'status-only', '--state', 'ok')
+        run('put', 'mac', 'tick-ok', '--interval', '300', '--state', 'ok')
+        run('put', 'mac', 'tick-warn', '--interval', '300', '--state', 'warn')
+        run('put', 'mac', 'tick-late', '--interval', '300', '--state', 'ok')
+        self.shift('mac', 'tick-late', 'updated', -(300 * 2 + aibus.GRACE + 1))
+        run('put', 'mac', 'tick-pid', '--interval', '300', '--pid', self.dead_pid())
+        run('put', 'mac', 'tick-done', '--interval', '300')
+        run('done', 'mac', 'tick-done', '--exit-code', '0')
+
+    GONE = {('xverify', 'ok-run'), ('xverify', 'bad-run'), ('mcp', 'gone'), ('job', 'closed-ok'),
+            ('job', 'marked-failed')}
+    KEPT = {('xverify', 'live'), ('job', 'no-pid'), ('job', 'status-only'), ('mac', 'tick-ok'),
+            ('mac', 'tick-warn'), ('mac', 'tick-late'), ('mac', 'tick-pid'), ('mac', 'tick-done')}
+
+    def test_done_removes_ended_and_keeps_live_and_interval_jobs(self):
+        self.seed()
+        self.assertEqual(set(ls()), self.GONE | self.KEPT)
+        self.assertEqual(ls()[('mac', 'tick-pid')]['status'], 'stopped')
+        self.assertEqual(ls()[('mac', 'tick-late')]['status'], 'late')
+        out = self.gc('--done')
+        self.assertEqual(out.strip(), f'removed {len(self.GONE)}')
+        self.assertEqual(set(ls()), self.KEPT)
+
+    def test_dry_run_lists_and_deletes_nothing(self):
+        self.seed()
+        before = sorted(p.name for p in self.home.rglob('*.json'))
+        out = self.gc('--done', '--dry-run')
+        lines = out.strip().splitlines()
+        self.assertEqual(lines[-1], f'would remove {len(self.GONE)}')
+        self.assertEqual({tuple(line.split()[2:4]) for line in lines[:-1]}, self.GONE)
+        self.assertEqual(sorted(p.name for p in self.home.rglob('*.json')), before)
+        out = self.gc('--dry-run', '--days', '0')
+        self.assertIn(('mac', 'tick-late'), {tuple(line.split()[2:4]) for line in out.splitlines()[:-1]})
+        self.assertEqual(sorted(p.name for p in self.home.rglob('*.json')), before)
+
+    def test_source_limits_the_sweep(self):
+        self.seed()
+        self.gc('--done', '--source', 'xverify')
+        left = set(ls())
+        self.assertNotIn(('xverify', 'ok-run'), left)
+        self.assertNotIn(('xverify', 'bad-run'), left)
+        self.assertIn(('mcp', 'gone'), left)
+        self.assertIn(('job', 'closed-ok'), left)
+        with self.assertRaises(SystemExit):
+            run('gc', '--done', '--source', '../escape')
+
+    def test_source_applies_to_days_too(self):
+        for source in ('a', 'b'):
+            run('put', source, 'old')
+            run('done', source, 'old', '--keep', '0')
+            self.shift(source, 'old', 'expires', -8 * 86400)
+        self.assertEqual(self.gc('--source', 'a').strip(), 'removed 1')
+        rows = json.loads(run('ls', '--json', '--all')[1])['items']
+        self.assertEqual({(r['source'], r['id']) for r in rows}, {('b', 'old')})
+
+    def test_expired_entries_are_left_for_days(self):
+        run('put', 'xverify', 'old')
+        run('done', 'xverify', 'old', '--keep', '0')
+        time.sleep(0.01)
+        self.assertEqual(self.gc('--done').strip(), 'removed 0')
+        self.assertTrue((self.home / 'xverify' / 'old.json').exists())
+
+    def test_done_and_days_together_are_refused(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            run('gc', '--done', '--days', '3')
+
+    def test_done_rechecks_under_the_lock(self):
+        run('put', 'xverify', 'r1')
+        run('done', 'xverify', 'r1', '--exit-code', '0')
+        path = self.home / 'xverify' / 'r1.json'
+        real_locked = aibus.locked
+
+        @contextlib.contextmanager
+        def restarted_while_waiting(folder):
+            fresh = json.loads(path.read_text())
+            fresh.update(state='running', pid=os.getpid(), updated=time.time())
+            path.write_text(json.dumps(fresh))
+            with real_locked(folder):
+                yield
+        aibus.locked = restarted_while_waiting
+        try:
+            out = self.gc('--done')
+        finally:
+            aibus.locked = real_locked
+        self.assertEqual(out.strip(), 'removed 0')
+        self.assertTrue(path.exists())
+
+    def test_empty_source_is_refused_not_widened(self):
+        run('put', 'a', 'x')
+        run('done', 'a', 'x')
+        for argv in (('gc', '--done', '--source', ''), ('gc', '--done', '--dry-run', '--source', ''),
+                     ('gc', '--days', '0', '--source', ''), ('ls', '--source', '')):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                run(*argv)
+        self.assertIn(('a', 'x'), ls())
+
+    def test_put_after_done_reopens_the_entry(self):
+        for item, argv in (('pid', ('--pid', str(os.getpid()), '--now', 'restarted')),
+                           ('ok', ('--state', 'ok')), ('warn', ('--state', 'warn', '--pid', str(os.getpid()))),
+                           ('running', ('--state', 'running'))):
+            run('put', 'job', item)
+            run('done', 'job', item, '--exit-code', '0', '--keep', '0')
+            run('put', 'job', item, *argv)
+        run('put', 'job', 'noted')
+        run('done', 'job', 'noted', '--exit-code', '0')
+        run('put', 'job', 'noted', '--link', 'report=/tmp/r.md')
+        rows = ls()
+        self.assertEqual(rows[('job', 'pid')]['status'], 'running')
+        self.assertNotIn('exit_code', rows[('job', 'pid')])
+        for item in ('pid', 'ok', 'warn', 'running'):
+            self.assertNotIn('expires', rows[('job', item)], item)
+        # A put that only adds to a closed entry leaves it closed.
+        self.assertEqual(rows[('job', 'noted')]['status'], 'finished')
+        self.assertIn('expires', rows[('job', 'noted')])
+        self.assertEqual(self.gc('--done').strip(), 'removed 1')
+        self.assertEqual(set(ls()), {('job', 'pid'), ('job', 'ok'), ('job', 'warn'), ('job', 'running')})
+
+    def test_moved_file_is_skipped_by_ls_and_gc(self):
+        run('put', 'b', 'other')
+        run('done', 'b', 'other')
+        (self.home / 'a').mkdir(mode=0o700)
+        moved = self.home / 'a' / 'x.json'
+        (self.home / 'b' / 'other.json').rename(moved)
+        code, out = run('ls', '--json')
+        data = json.loads(out)
+        self.assertEqual(data['items'], [])
+        self.assertTrue(any('does not match' in w for w in data['warnings']), data['warnings'])
+        self.assertEqual(self.gc('--done', '--dry-run').strip(), 'would remove 0')
+        self.assertEqual(self.gc('--done').strip(), 'removed 0')
+        self.assertTrue(moved.exists())
+
+    def test_deeply_nested_file_is_a_warning_not_a_crash(self):
+        run('put', 'a', 'over')
+        run('done', 'a', 'over')
+        (self.home / 'a' / 'deep.json').write_text('[' * 100000 + ']' * 100000)
+        code, out = run('ls', '--json')
+        self.assertEqual([r['id'] for r in json.loads(out)['items']], ['over'])
+        self.assertEqual(self.gc('--done').strip(), 'removed 1')
+
+    def test_ls_json_expired_matches_the_default_list(self):
+        run('put', 'job', 'shown')
+        run('done', 'job', 'shown')
+        run('put', 'job', 'hidden')
+        run('done', 'job', 'hidden', '--keep', '0')
+        time.sleep(0.01)
+        default = set(ls())
+        rows = json.loads(run('ls', '--json', '--all')[1])['items']
+        self.assertEqual({(r['source'], r['id']) for r in rows if not r['expired']}, default)
+        self.assertEqual(default, {('job', 'shown')})
+
+
 if __name__ == '__main__':
     unittest.main()

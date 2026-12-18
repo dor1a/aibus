@@ -69,12 +69,15 @@ aibus needs Python 3.9 or later and uses only the standard library, so the macOS
 
 | Command | What it does |
 | -- | -- |
-| `aibus put SOURCE ID [options]` | Create the entry or update the fields you pass. The rest stay as they were. A `--pid` other than the stored one starts the entry over, so a new process does not inherit the old run's start time, progress or exit code |
+| `aibus put SOURCE ID [options]` | Create the entry or update the fields you pass. The rest stay as they were. A `--pid` other than the stored one starts the entry over, so a new process does not inherit the old run's start time, progress or exit code. On an entry closed with `done`, any `--pid` starts it over and a `--state` of `running`, `ok` or `warn` reopens it, so it no longer expires |
 | `aibus done SOURCE ID [--exit-code N] [--keep SEC]` | Mark it `finished`, or `failed` for a non-zero exit code, and keep showing it for a day (or `--keep` seconds) |
 | `aibus rm SOURCE ID [--pid PID]` | Delete the entry. With `--pid`, delete it only if that process wrote it |
 | `aibus ls [--json] [--all] [--source S] [--reader NAME]` | List entries with their judged status. `--all` includes expired ones. `--reader` records who read, for `status` |
 | `aibus status [--json]` | Show what is connected: the bus folder, every source that wrote and every reader that read |
-| `aibus gc [--days N]` | Delete entries whose expiry passed more than N days ago, and `stopped` or `late` entries with no update for N days (default 7) |
+| `aibus gc [--days N] [--source S] [--dry-run]` | Delete entries whose expiry passed more than N days ago, and `stopped` or `late` entries with no update for N days (default 7) |
+| `aibus gc --done [--source S] [--dry-run]` | Delete every entry the default `ls` shows as over, now: `finished`, `failed`, `stopped`, and `ok` or `warn` closed with `done`. `running` entries, `ok` or `warn` entries never closed with `done`, and jobs with `--interval` stay, whatever their status. Expired entries are left to `gc --days` |
+
+`--source` limits `gc` to one source. `--dry-run` prints each entry it would delete with its status, then `would remove N`, and deletes nothing.
 
 `SOURCE` groups entries, for example `xverify`, `mcp` or `mac`. `SOURCE` and `ID` take letters, digits, `.`, `_` and `-`, start with a letter or digit, and are at most 128 characters.
 
@@ -158,6 +161,8 @@ Times are Unix seconds. Fields a tool never set are absent rather than `null`.
 
 `state` is what the tool last wrote. `status` is what to show: it is `stopped` or `late` when the tool went away without saying so, and the same as `state` otherwise. Unreadable files are listed in `warnings` and skipped.
 
+`expired` is true once the entry's `--keep` time has passed. It is the only thing the default list hides, so without `--all` every item has `expired: false`. A `finished` entry inside its `--keep` day is not expired and is listed. With `--all`, the items with `expired: false` are exactly what plain `aibus ls` shows.
+
 A viewer should pass `--reader NAME` (aitop passes `--reader aitop`). aibus then notes when that viewer last read, at most every ten seconds, so `aibus status` can show it.
 
 ## How it works
@@ -204,7 +209,7 @@ stateDiagram-v2
 | Folder | `~/.local/state/aibus/<source>/<id>.json`, or `$AIBUS_HOME` |
 | Permissions | Folders 700, files 600 |
 | Refused | A bus folder that is a symlink or belongs to someone else stops every command. A source folder like that is refused by `put`, `done` and `rm`, skipped with a warning by `ls`, and skipped without one by `gc`. Symlinked entries are skipped with a warning |
-| Broken entries | An entry is malformed when a field has the wrong type or range, for example `NaN`, a progress past its total or a negative interval. `ls` skips it with a warning, and `put` and `done` leave it alone and fail, so `aibus rm` is the way to start it over |
+| Broken entries | An entry is malformed when a field has the wrong type or range, for example `NaN`, a progress past its total or a negative interval, or when its `source` and `id` are not the folder and file it sits in. `ls` skips it with a warning, and `put` and `done` leave it alone and fail, so `aibus rm` is the way to start it over |
 | Writes | Each update holds a lock on its source folder and replaces the file atomically, so concurrent updates do not lose fields. `gc` decides again under the same lock, so it never deletes an entry that was just updated |
 
 Entries carry whatever text your tools put in them, such as file paths and command output. Keep secrets out of `--now` and `--link`.
